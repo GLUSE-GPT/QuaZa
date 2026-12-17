@@ -1,0 +1,21 @@
+services:
+  - type: web
+    name: quaza-getkey
+    runtime: python
+    plan: starter
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn main:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /health
+    disk:
+      name: quaza-getkey-data
+      mountPath: /var/data
+      sizeGB: 1
+    envVars:
+      - key: GETKEY_SECRET
+        generateValue: true
+      - key: KEY_REWARD_POINTS
+        value: "10"
+      - key: DB_PATH
+        value: /var/data/getkeys.sqlite3
+      - key: PUBLIC_BASE_URL
+        sync: false
