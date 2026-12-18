@@ -1,12 +1,16 @@
-import os, sqlite3, hashlib, secrets, hmac, time
+import os, sqlite3, hashlib, secrets, hmac, time, tempfile
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 from pathlib import Path
 from fastapi import FastAPI, Request, Header
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse, FileResponse
+from starlette.background import BackgroundTask
 from pydantic import BaseModel, Field
 
 SECRET=os.environ.get('GETKEY_SECRET','').strip()
+BACKUP_TOKEN=os.environ.get('BACKUP_TOKEN','').strip()
+if SECRET and len(SECRET) < 32:
+    raise RuntimeError('GETKEY_SECRET phải có tối thiểu 32 ký tự.')
 DB=Path(os.environ.get('DB_PATH','/var/data/getkeys.sqlite3'))
 BASE_URL=os.environ.get('PUBLIC_BASE_URL','').rstrip('/')
 REWARD=max(1,int(os.environ.get('KEY_REWARD_POINTS','10')))
@@ -25,6 +29,7 @@ def conn():
     CREATE TABLE IF NOT EXISTS keys(key TEXT PRIMARY KEY,user_id INTEGER NOT NULL,points INTEGER NOT NULL,created_at TEXT NOT NULL,status TEXT NOT NULL DEFAULT 'issued',redeem_id TEXT UNIQUE,redeemed_at TEXT,confirmed_at TEXT);
     CREATE TABLE IF NOT EXISTS claims(id INTEGER PRIMARY KEY AUTOINCREMENT,user_id INTEGER NOT NULL,day TEXT NOT NULL,session_hash TEXT NOT NULL UNIQUE,key TEXT NOT NULL UNIQUE,device_hash TEXT,created_at TEXT NOT NULL);
     CREATE INDEX IF NOT EXISTS idx_claims_day ON claims(user_id,day);
+    CREATE TABLE IF NOT EXISTS request_nonces (nonce TEXT PRIMARY KEY, expires_at INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS rate_limits (
         bucket TEXT NOT NULL, key_hash TEXT NOT NULL, window_start INTEGER NOT NULL, hits INTEGER NOT NULL,
         PRIMARY KEY(bucket,key_hash,window_start)
@@ -42,9 +47,29 @@ def conn():
     if 'redeemed_at' in key_cols: c.execute("UPDATE keys SET status='confirmed' WHERE redeemed_at IS NOT NULL AND status='issued'")
     c.commit()
     return c
-def auth(secret: str | None):
-    supplied=(secret or '').strip()
-    return bool(SECRET) and hmac.compare_digest(supplied,SECRET)
+def verify_signed_request(c, request: Request, body: bytes) -> bool:
+    """Verify bot-to-server HMAC; timestamp and one-time nonce prevent replay."""
+    if not SECRET:
+        return False
+    ts = request.headers.get('X-GetKey-Timestamp', '')
+    nonce = request.headers.get('X-GetKey-Nonce', '')
+    supplied = request.headers.get('X-GetKey-Signature', '').lower()
+    if not ts.isdigit() or not (16 <= len(nonce) <= 128) or len(supplied) != 64:
+        return False
+    stamp = int(ts)
+    if abs(int(time.time()) - stamp) > 60:
+        return False
+    body_hash = hashlib.sha256(body).hexdigest()
+    canonical = '\n'.join(('POST', request.url.path, ts, nonce, body_hash))
+    expected = hmac.new(SECRET.encode(), canonical.encode(), hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(supplied, expected):
+        return False
+    try:
+        c.execute('DELETE FROM request_nonces WHERE expires_at < ?', (int(time.time()),))
+        c.execute('INSERT INTO request_nonces(nonce,expires_at) VALUES(?,?)', (nonce, stamp + 120))
+    except sqlite3.IntegrityError:
+        return False
+    return True
 
 def allow_rate(c, bucket: str, identity: str, limit: int, window_seconds: int=60) -> bool:
     # Persistent, atomic fixed-window limiter. Store only a digest of client identity.
@@ -68,27 +93,24 @@ class RedeemIn(BaseModel): user_id:int=Field(gt=0); key:str=Field(min_length=14,
 class ConfirmIn(BaseModel): user_id:int=Field(gt=0); key:str=Field(min_length=14,max_length=14,pattern=r'^QUAZA-[A-F0-9]{8}$'); redeem_id:str=Field(min_length=12,max_length=128)
 
 @app.post('/api/session')
-async def create_session(body:SessionIn,request:Request, x_getkey_secret: str | None = Header(default=None, alias='X-GetKey-Secret')):
-    if not auth(x_getkey_secret): return err('Secret không hợp lệ.',403)
+async def create_session(body:SessionIn,request:Request):
     token=secrets.token_urlsafe(32); exp=int(time.time())+900; th=digest(token)
     device=digest(body.device_id) if body.device_id else None
     c=conn()
     try:
         c.execute('BEGIN IMMEDIATE')
+        if not verify_signed_request(c, request, await request.body()): c.rollback(); return err('Chữ ký xác thực không hợp lệ hoặc đã được sử dụng.',403)
         if not allow_rate(c,'session',client_identity(request)+':'+str(body.user_id),10,60): c.rollback(); return err('Quá nhiều yêu cầu tạo phiên. Vui lòng thử lại sau.',429)
         c.execute('INSERT INTO sessions VALUES(?,?,?,?,?)',(th,body.user_id,exp,device,now().isoformat())); c.commit()
     finally: c.close()
     base=BASE_URL or str(request.base_url).rstrip('/')
-    return {'ok':True,'url':f'{base}/?token={token}','expires_in':900}
+    return {'ok':True,'url':f'{base}/#token={token}','expires_in':900}
 
 @app.get('/',response_class=HTMLResponse)
 async def home(request:Request):
-    token=request.query_params.get('token','')
-    c=conn()
-    try: row=c.execute('SELECT user_id,expires_at FROM sessions WHERE token_hash=?',(digest(token),)).fetchone()
-    finally: c.close()
-    if not row or row['expires_at']<int(time.time()): return HTMLResponse(PAGE.replace('@@TOKEN@@','').replace('@@ERROR@@','Phiên không hợp lệ hoặc đã hết hạn. Hãy gửi /getkey trong Telegram.'),status_code=401,headers={'Referrer-Policy':'no-referrer','Cache-Control':'no-store','X-Content-Type-Options':'nosniff','X-Frame-Options':'DENY'})
-    return HTMLResponse(PAGE.replace('@@TOKEN@@',token).replace('@@ERROR@@',''), headers={'Referrer-Policy':'no-referrer','Cache-Control':'no-store','X-Content-Type-Options':'nosniff','X-Frame-Options':'DENY'})
+    # Session token is carried in the URL fragment, never in the HTTP request URL/logs.
+    headers={'Referrer-Policy':'no-referrer','Cache-Control':'no-store','X-Content-Type-Options':'nosniff','X-Frame-Options':'DENY'}
+    return HTMLResponse(PAGE.replace('@@TOKEN@@','').replace('@@ERROR@@',''), headers=headers)
 
 @app.post('/api/claim')
 async def claim(body:ClaimIn,request:Request):
@@ -96,10 +118,11 @@ async def claim(body:ClaimIn,request:Request):
     th=digest(body.token); device=digest(body.device_id) if body.device_id else None; c=conn()
     try:
         c.execute('BEGIN IMMEDIATE')
+        if not allow_rate(c,'claim_ip',client_identity(request),60,60): c.rollback(); return err('Quá nhiều yêu cầu từ mạng này. Vui lòng thử lại sau.',429)
         if not allow_rate(c,'claim',th,10,60): c.rollback(); return err('Quá nhiều lần thử nhận key từ phiên này.',429)
         s=c.execute('SELECT * FROM sessions WHERE token_hash=?',(th,)).fetchone()
         if not s or s['expires_at']<int(time.time()): c.rollback(); return err('Phiên đã hết hạn. Hãy lấy link mới.',401)
-        if s['device_hash'] and device and not hmac.compare_digest(s['device_hash'],device): c.rollback(); return err('Phiên đã được liên kết với trình duyệt khác.',403)
+        if s['device_hash'] and (not device or not hmac.compare_digest(s['device_hash'],device)): c.rollback(); return err('Phiên đã được liên kết với trình duyệt khác.',403)
         if not s['device_hash'] and device: c.execute('UPDATE sessions SET device_hash=? WHERE token_hash=?',(device,th))
         # Retry cùng phiên luôn trả lại key cũ, không tiêu thêm lượt.
         old=c.execute('SELECT key FROM claims WHERE session_hash=?',(th,)).fetchone()
@@ -117,11 +140,11 @@ async def claim(body:ClaimIn,request:Request):
     finally: c.close()
 
 @app.post('/api/redeem')
-async def redeem(body:RedeemIn,request:Request,x_getkey_secret: str | None = Header(default=None, alias='X-GetKey-Secret')):
-    if not auth(x_getkey_secret): return err('Không được phép.',403)
+async def redeem(body:RedeemIn,request:Request):
     key=body.key.strip().upper(); c=conn()
     try:
         c.execute('BEGIN IMMEDIATE')
+        if not verify_signed_request(c, request, await request.body()): c.rollback(); return err('Chữ ký xác thực không hợp lệ hoặc đã được sử dụng.',403)
         if not allow_rate(c,'redeem',str(body.user_id),30,60): c.rollback(); return err('Quá nhiều yêu cầu đổi key.',429)
         row=c.execute('SELECT * FROM keys WHERE key=?',(key,)).fetchone()
         if not row: c.rollback(); return err('Key không tồn tại.',404)
@@ -135,11 +158,11 @@ async def redeem(body:RedeemIn,request:Request,x_getkey_secret: str | None = Hea
     finally: c.close()
 
 @app.post('/api/confirm')
-async def confirm(body:ConfirmIn,request:Request,x_getkey_secret: str | None = Header(default=None, alias='X-GetKey-Secret')):
-    if not auth(x_getkey_secret): return err('Không được phép.',403)
+async def confirm(body:ConfirmIn,request:Request):
     c=conn()
     try:
         c.execute('BEGIN IMMEDIATE')
+        if not verify_signed_request(c, request, await request.body()): c.rollback(); return err('Chữ ký xác thực không hợp lệ hoặc đã được sử dụng.',403)
         if not allow_rate(c,'confirm',str(body.user_id),30,60): c.rollback(); return err('Quá nhiều yêu cầu xác nhận.',429)
         row=c.execute('SELECT * FROM keys WHERE key=?',(body.key.strip().upper(),)).fetchone()
         if not row: c.rollback(); return err('Key không tồn tại.',404)
@@ -151,6 +174,39 @@ async def confirm(body:ConfirmIn,request:Request,x_getkey_secret: str | None = H
     except Exception: c.rollback(); return err('Không thể xác nhận, hãy retry.',500)
     finally: c.close()
 
+@app.get('/admin/backup.sqlite3')
+async def download_database_backup(x_backup_token: str | None = Header(default=None, alias='X-Backup-Token')):
+    # Separate high-entropy secret; never put it in the URL where it can enter logs.
+    if not BACKUP_TOKEN or not x_backup_token or not hmac.compare_digest(x_backup_token, BACKUP_TOKEN):
+        return err('Không được phép truy cập.', 404)
+    if not DB.is_file():
+        return err('Không tìm thấy database trên máy chủ.', 404)
+
+    fd, backup_path = tempfile.mkstemp(prefix='quaza-getkeys-', suffix='.sqlite3')
+    os.close(fd)
+    try:
+        # SQLite's backup API includes committed data from the WAL safely.
+        source = sqlite3.connect(str(DB), timeout=25)
+        target = sqlite3.connect(backup_path)
+        try:
+            source.backup(target)
+        finally:
+            target.close()
+            source.close()
+        return FileResponse(
+            backup_path,
+            media_type='application/vnd.sqlite3',
+            filename='getkeys-backup.sqlite3',
+            headers={'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff'},
+            background=BackgroundTask(lambda: os.path.exists(backup_path) and os.remove(backup_path)),
+        )
+    except Exception:
+        try:
+            os.remove(backup_path)
+        except OSError:
+            pass
+        return err('Không thể tạo bản sao lưu database.', 500)
+
 @app.get('/health')
 async def health():
     try:
@@ -161,5 +217,5 @@ async def health():
 PAGE=r'''<!doctype html><html lang="vi" data-theme="dark"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><meta name="theme-color" content="#090b18"><title>QuaZa AI Premium • Get Key</title><style>
 :root{color-scheme:dark;--bg:#080b18;--card:#11182beF;--fg:#f7f8ff;--muted:#aeb9d8;--line:#ffffff20;--accent:#9a76ff;--field:#ffffff0b} [data-theme=light]{color-scheme:light;--bg:#eef1ff;--card:#fff;--fg:#17152b;--muted:#626985;--line:#7770a533;--field:#7770a510}*{box-sizing:border-box}body{margin:0;min-height:100vh;padding:22px;display:grid;place-items:center;font-family:Inter,system-ui,Arial;color:var(--fg);background:radial-gradient(ellipse at 18% 0%,#354b9b88,transparent 43%),radial-gradient(ellipse at 90% 75%,#7c269d66,transparent 40%),var(--bg);transition:.3s}.card{width:min(100%,490px);padding:clamp(22px,6vw,34px);border:1px solid var(--line);border-radius:30px;background:var(--card);box-shadow:0 28px 100px #0007;backdrop-filter:blur(22px);animation:rise .55s ease}@keyframes rise{from{opacity:0;transform:translateY(16px)}to{opacity:1;transform:none}}.top{display:flex;align-items:center;justify-content:space-between}.logo{width:58px;height:58px;border-radius:19px;display:grid;place-items:center;font-size:29px;background:linear-gradient(135deg,#667aff,#bd59ff);box-shadow:0 8px 32px #866aff66}.theme{border:1px solid var(--line);background:var(--field);color:var(--fg);border-radius:12px;padding:10px 13px}h1{font-size:clamp(25px,6vw,31px);margin:22px 0 8px;letter-spacing:-.8px}.grad{background:linear-gradient(90deg,#8293ff,#d08cff);background-clip:text;color:transparent}.sub{color:var(--muted);line-height:1.65;margin:0 0 24px}.stats{display:flex;gap:11px;margin:22px 0}.stat{flex:1;padding:15px;border-radius:17px;background:var(--field);border:1px solid var(--line)}.stat b{display:block;font-size:22px}.stat small{color:var(--muted)}.btn{width:100%;border:0;border-radius:16px;padding:17px;font-size:16px;font-weight:850;color:white;background:linear-gradient(100deg,#6478ff,#a34dff);cursor:pointer;box-shadow:0 10px 30px #765cff55;transition:.2s}.btn:active{transform:scale(.985)}.btn:disabled{opacity:.6;cursor:wait}.key{display:none;margin-top:18px;padding:18px;border:1px dashed #8f8cff;border-radius:17px;background:#7771ff13;text-align:center}.key strong{display:block;font-size:clamp(20px,5vw,25px);letter-spacing:1px;margin:8px 0 15px;color:#aeb7ff;overflow-wrap:anywhere}.copy{border:1px solid #777cff;color:var(--fg);background:#777cff20;padding:11px 20px;border-radius:11px;font-weight:750}.error{color:#ff829d;margin:13px 0;min-height:20px}.notice{margin-top:17px;color:var(--muted);font-size:13px;line-height:1.7}.footer{text-align:center;color:var(--muted);opacity:.65;font-size:11px;margin-top:25px;letter-spacing:1.3px}.back{display:inline-block;margin-top:13px;color:#aeb7ff;text-decoration:none;font-weight:700}
 </style></head><body><main class="card"><div class="top"><div class="logo">✦</div><button class="theme" id="theme" aria-label="Đổi giao diện">☀️ / 🌙</button></div><h1>QuaZa AI <span class="grad">PREMIUM</span></h1><p class="sub">Cổng nhận điểm thưởng cá nhân. Key được liên kết với tài khoản Telegram đã yêu cầu phiên này.</p><div class="stats"><div class="stat"><b>5 lượt</b><small>Tối đa mỗi ngày</small></div><div class="stat"><b>@@POINTS@@</b><small>Điểm / key</small></div></div><button class="btn" id="claim">✦ &nbsp; NHẬN KEY NGAY</button><div class="error" id="error">@@ERROR@@</div><section class="key" id="result"><small>KEY CỦA BẠN</small><strong id="key"></strong><button class="copy" id="copy">COPY KEY</button><br><a class="back" href="https://t.me/quazaainotification">QUAY LẠI TELEGRAM ↗</a></section><p class="notice">Sau khi nhận key, quay lại bot và nhập <b>/key QUAZA-XXXXXXXX</b>. Mỗi phiên chỉ tạo một key; gửi lại yêu cầu sẽ trả đúng key cũ.</p><div class="footer">QUAZA AI V9 · VIP REWARD GATEWAY</div></main><script>
-const token='@@TOKEN@@',btn=document.getElementById('claim'),err=document.getElementById('error');let device=localStorage.getItem('quaza_device_id');if(!device){device=(crypto.randomUUID?crypto.randomUUID():('qz-'+Date.now()+'-'+Math.random().toString(36).slice(2)));localStorage.setItem('quaza_device_id',device)}document.getElementById('theme').onclick=()=>{const e=document.documentElement;e.dataset.theme=e.dataset.theme==='dark'?'light':'dark';localStorage.setItem('quaza_theme',e.dataset.theme)};document.documentElement.dataset.theme=localStorage.getItem('quaza_theme')||'dark';btn.onclick=async()=>{btn.disabled=true;btn.textContent='ĐANG XỬ LÝ...';err.textContent='';try{const r=await fetch('/api/claim',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({token,device_id:device})});const d=await r.json();if(!r.ok||!d.ok)throw Error(d.error||'Không thể tạo key');document.getElementById('key').textContent=d.key;document.getElementById('result').style.display='block';btn.textContent=d.reused?'KEY ĐÃ ĐƯỢC TẠO':'ĐÃ NHẬN KEY';}catch(e){err.textContent=e.message;btn.textContent='THỬ LẠI';btn.disabled=false}};document.getElementById('copy').onclick=async()=>{const v=document.getElementById('key').textContent;try{await navigator.clipboard.writeText(v);document.getElementById('copy').textContent='ĐÃ COPY ✓'}catch{err.textContent='Không copy tự động được. Hãy nhấn giữ key để sao chép.'}};
+const token=new URLSearchParams(location.hash.slice(1)).get('token')||'',btn=document.getElementById('claim'),err=document.getElementById('error');history.replaceState(null,'',location.pathname+location.search);if(!token)err.textContent='Thiếu liên kết phiên. Hãy gửi /getkey trong Telegram.';let device=localStorage.getItem('quaza_device_id');if(!device){device=(crypto.randomUUID?crypto.randomUUID():('qz-'+Date.now()+'-'+Math.random().toString(36).slice(2)));localStorage.setItem('quaza_device_id',device)}document.getElementById('theme').onclick=()=>{const e=document.documentElement;e.dataset.theme=e.dataset.theme==='dark'?'light':'dark';localStorage.setItem('quaza_theme',e.dataset.theme)};document.documentElement.dataset.theme=localStorage.getItem('quaza_theme')||'dark';btn.onclick=async()=>{btn.disabled=true;btn.textContent='ĐANG XỬ LÝ...';err.textContent='';try{const r=await fetch('/api/claim',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({token,device_id:device})});const d=await r.json();if(!r.ok||!d.ok)throw Error(d.error||'Không thể tạo key');document.getElementById('key').textContent=d.key;document.getElementById('result').style.display='block';btn.textContent=d.reused?'KEY ĐÃ ĐƯỢC TẠO':'ĐÃ NHẬN KEY';}catch(e){err.textContent=e.message;btn.textContent='THỬ LẠI';btn.disabled=false}};document.getElementById('copy').onclick=async()=>{const v=document.getElementById('key').textContent;try{await navigator.clipboard.writeText(v);document.getElementById('copy').textContent='ĐÃ COPY ✓'}catch{err.textContent='Không copy tự động được. Hãy nhấn giữ key để sao chép.'}};
 </script></body></html>'''.replace('@@POINTS@@',str(REWARD))
