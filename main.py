@@ -2,7 +2,7 @@ import os, sqlite3, hashlib, secrets, hmac, time
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 from pathlib import Path
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, Request, Header
 from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel, Field
 
@@ -25,6 +25,11 @@ def conn():
     CREATE TABLE IF NOT EXISTS keys(key TEXT PRIMARY KEY,user_id INTEGER NOT NULL,points INTEGER NOT NULL,created_at TEXT NOT NULL,status TEXT NOT NULL DEFAULT 'issued',redeem_id TEXT UNIQUE,redeemed_at TEXT,confirmed_at TEXT);
     CREATE TABLE IF NOT EXISTS claims(id INTEGER PRIMARY KEY AUTOINCREMENT,user_id INTEGER NOT NULL,day TEXT NOT NULL,session_hash TEXT NOT NULL UNIQUE,key TEXT NOT NULL UNIQUE,device_hash TEXT,created_at TEXT NOT NULL);
     CREATE INDEX IF NOT EXISTS idx_claims_day ON claims(user_id,day);
+    CREATE TABLE IF NOT EXISTS rate_limits (
+        bucket TEXT NOT NULL, key_hash TEXT NOT NULL, window_start INTEGER NOT NULL, hits INTEGER NOT NULL,
+        PRIMARY KEY(bucket,key_hash,window_start)
+    );
+    CREATE INDEX IF NOT EXISTS idx_rate_limits_window ON rate_limits(window_start);
     ''')
     # Additive migrations preserve databases from the earlier Get Key Server.
     key_cols={r['name'] for r in c.execute('PRAGMA table_info(keys)')}
@@ -37,22 +42,40 @@ def conn():
     if 'redeemed_at' in key_cols: c.execute("UPDATE keys SET status='confirmed' WHERE redeemed_at IS NOT NULL AND status='issued'")
     c.commit()
     return c
-def auth(req):
-    supplied=req.headers.get('X-GetKey-Secret','')
+def auth(secret: str | None):
+    supplied=(secret or '').strip()
     return bool(SECRET) and hmac.compare_digest(supplied,SECRET)
+
+def allow_rate(c, bucket: str, identity: str, limit: int, window_seconds: int=60) -> bool:
+    # Persistent, atomic fixed-window limiter. Store only a digest of client identity.
+    stamp=int(time.time()); start=stamp-(stamp % window_seconds); key_hash=digest(identity)
+    c.execute('DELETE FROM rate_limits WHERE window_start < ?', (start-window_seconds*2,))
+    row=c.execute('SELECT hits FROM rate_limits WHERE bucket=? AND key_hash=? AND window_start=?',
+                  (bucket,key_hash,start)).fetchone()
+    if row and int(row['hits']) >= limit: return False
+    c.execute('INSERT INTO rate_limits(bucket,key_hash,window_start,hits) VALUES(?,?,?,1) '
+              'ON CONFLICT(bucket,key_hash,window_start) DO UPDATE SET hits=hits+1',
+              (bucket,key_hash,start))
+    return True
+
+def client_identity(request: Request) -> str:
+    # Do not trust X-Forwarded-For supplied by arbitrary clients.
+    return request.client.host if request.client else 'unknown'
 def err(msg,status=400): return JSONResponse({'ok':False,'error':msg},status_code=status)
-class SessionIn(BaseModel): user_id:int=Field(gt=0); device_id:str|None=None
-class ClaimIn(BaseModel): token:str; device_id:str|None=None
-class RedeemIn(BaseModel): user_id:int=Field(gt=0); key:str
-class ConfirmIn(BaseModel): user_id:int=Field(gt=0); key:str; redeem_id:str
+class SessionIn(BaseModel): user_id:int=Field(gt=0); device_id:str|None=Field(default=None,max_length=128)
+class ClaimIn(BaseModel): token:str=Field(min_length=20,max_length=256); device_id:str|None=Field(default=None,max_length=128)
+class RedeemIn(BaseModel): user_id:int=Field(gt=0); key:str=Field(min_length=14,max_length=14,pattern=r'^QUAZA-[A-F0-9]{8}$')
+class ConfirmIn(BaseModel): user_id:int=Field(gt=0); key:str=Field(min_length=14,max_length=14,pattern=r'^QUAZA-[A-F0-9]{8}$'); redeem_id:str=Field(min_length=12,max_length=128)
 
 @app.post('/api/session')
-async def create_session(body:SessionIn,request:Request):
-    if not auth(request): return err('Secret không hợp lệ.',403)
+async def create_session(body:SessionIn,request:Request, x_getkey_secret: str | None = Header(default=None, alias='X-GetKey-Secret')):
+    if not auth(x_getkey_secret): return err('Secret không hợp lệ.',403)
     token=secrets.token_urlsafe(32); exp=int(time.time())+900; th=digest(token)
     device=digest(body.device_id) if body.device_id else None
     c=conn()
     try:
+        c.execute('BEGIN IMMEDIATE')
+        if not allow_rate(c,'session',client_identity(request)+':'+str(body.user_id),10,60): c.rollback(); return err('Quá nhiều yêu cầu tạo phiên. Vui lòng thử lại sau.',429)
         c.execute('INSERT INTO sessions VALUES(?,?,?,?,?)',(th,body.user_id,exp,device,now().isoformat())); c.commit()
     finally: c.close()
     base=BASE_URL or str(request.base_url).rstrip('/')
@@ -64,15 +87,16 @@ async def home(request:Request):
     c=conn()
     try: row=c.execute('SELECT user_id,expires_at FROM sessions WHERE token_hash=?',(digest(token),)).fetchone()
     finally: c.close()
-    if not row or row['expires_at']<int(time.time()): return HTMLResponse(PAGE.replace('@@TOKEN@@','').replace('@@ERROR@@','Phiên không hợp lệ hoặc đã hết hạn. Hãy gửi /getkey trong Telegram.'),status_code=401)
-    return HTMLResponse(PAGE.replace('@@TOKEN@@',token).replace('@@ERROR@@',''))
+    if not row or row['expires_at']<int(time.time()): return HTMLResponse(PAGE.replace('@@TOKEN@@','').replace('@@ERROR@@','Phiên không hợp lệ hoặc đã hết hạn. Hãy gửi /getkey trong Telegram.'),status_code=401,headers={'Referrer-Policy':'no-referrer','Cache-Control':'no-store','X-Content-Type-Options':'nosniff','X-Frame-Options':'DENY'})
+    return HTMLResponse(PAGE.replace('@@TOKEN@@',token).replace('@@ERROR@@',''), headers={'Referrer-Policy':'no-referrer','Cache-Control':'no-store','X-Content-Type-Options':'nosniff','X-Frame-Options':'DENY'})
 
 @app.post('/api/claim')
-async def claim(body:ClaimIn):
+async def claim(body:ClaimIn,request:Request):
     if not body.token: return err('Thiếu mã phiên.',401)
     th=digest(body.token); device=digest(body.device_id) if body.device_id else None; c=conn()
     try:
         c.execute('BEGIN IMMEDIATE')
+        if not allow_rate(c,'claim',th,10,60): c.rollback(); return err('Quá nhiều lần thử nhận key từ phiên này.',429)
         s=c.execute('SELECT * FROM sessions WHERE token_hash=?',(th,)).fetchone()
         if not s or s['expires_at']<int(time.time()): c.rollback(); return err('Phiên đã hết hạn. Hãy lấy link mới.',401)
         if s['device_hash'] and device and not hmac.compare_digest(s['device_hash'],device): c.rollback(); return err('Phiên đã được liên kết với trình duyệt khác.',403)
@@ -93,11 +117,13 @@ async def claim(body:ClaimIn):
     finally: c.close()
 
 @app.post('/api/redeem')
-async def redeem(body:RedeemIn,request:Request):
-    if not auth(request): return err('Không được phép.',403)
+async def redeem(body:RedeemIn,request:Request,x_getkey_secret: str | None = Header(default=None, alias='X-GetKey-Secret')):
+    if not auth(x_getkey_secret): return err('Không được phép.',403)
     key=body.key.strip().upper(); c=conn()
     try:
-        c.execute('BEGIN IMMEDIATE'); row=c.execute('SELECT * FROM keys WHERE key=?',(key,)).fetchone()
+        c.execute('BEGIN IMMEDIATE')
+        if not allow_rate(c,'redeem',str(body.user_id),30,60): c.rollback(); return err('Quá nhiều yêu cầu đổi key.',429)
+        row=c.execute('SELECT * FROM keys WHERE key=?',(key,)).fetchone()
         if not row: c.rollback(); return err('Key không tồn tại.',404)
         if row['user_id']!=body.user_id: c.rollback(); return err('Key này thuộc tài khoản Telegram khác.',403)
         if row['status']=='confirmed':
@@ -109,11 +135,13 @@ async def redeem(body:RedeemIn,request:Request):
     finally: c.close()
 
 @app.post('/api/confirm')
-async def confirm(body:ConfirmIn,request:Request):
-    if not auth(request): return err('Không được phép.',403)
+async def confirm(body:ConfirmIn,request:Request,x_getkey_secret: str | None = Header(default=None, alias='X-GetKey-Secret')):
+    if not auth(x_getkey_secret): return err('Không được phép.',403)
     c=conn()
     try:
-        c.execute('BEGIN IMMEDIATE'); row=c.execute('SELECT * FROM keys WHERE key=?',(body.key.strip().upper(),)).fetchone()
+        c.execute('BEGIN IMMEDIATE')
+        if not allow_rate(c,'confirm',str(body.user_id),30,60): c.rollback(); return err('Quá nhiều yêu cầu xác nhận.',429)
+        row=c.execute('SELECT * FROM keys WHERE key=?',(body.key.strip().upper(),)).fetchone()
         if not row: c.rollback(); return err('Key không tồn tại.',404)
         if row['user_id']!=body.user_id or row['redeem_id']!=body.redeem_id: c.rollback(); return err('Thông tin giao dịch không khớp.',403)
         if row['status']=='confirmed': c.commit(); return {'ok':True,'status':'confirmed','already_confirmed':True}
