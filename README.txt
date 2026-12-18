@@ -26,3 +26,4 @@ POST /api/confirm (HMAC, giao dich idempotent)
 
 Bot va server phai dung cung GETKEY_SECRET. Deploy server truoc, sau do cap nhat bot.
 Khong chia se secret trong chat, log, screenshot hoac GitHub.
+\n\nLINK4M V11:\n- Dat LINK4M_API_TOKEN trong Render Environment cua Get Key Server.\n- Server tao URL dich co token phien va goi https://link4m.co/api-shorten/v2 de lay shortenedUrl.\n- Bot chi nhan link Link4m; token phien khong duoc gui truc tiep cho bot.\n- API trong tai lieu Link4m hien chi xac nhan rut gon link; chua co callback/API xac minh hoan thanh quang cao.\n
