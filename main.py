@@ -1,14 +1,12 @@
-import os, sqlite3, hashlib, secrets, hmac, time, tempfile
+import os, sqlite3, hashlib, secrets, hmac, time
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 from pathlib import Path
 from fastapi import FastAPI, Request, Header
-from fastapi.responses import HTMLResponse, JSONResponse, FileResponse
-from starlette.background import BackgroundTask
+from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel, Field
 
 SECRET=os.environ.get('GETKEY_SECRET','').strip()
-BACKUP_TOKEN=os.environ.get('BACKUP_TOKEN','').strip()
 if SECRET and len(SECRET) < 32:
     raise RuntimeError('GETKEY_SECRET phải có tối thiểu 32 ký tự.')
 DB=Path(os.environ.get('DB_PATH','/var/data/getkeys.sqlite3'))
@@ -173,39 +171,6 @@ async def confirm(body:ConfirmIn,request:Request):
         c.commit(); return {'ok':True,'status':'confirmed'}
     except Exception: c.rollback(); return err('Không thể xác nhận, hãy retry.',500)
     finally: c.close()
-
-@app.get('/admin/backup.sqlite3')
-async def download_database_backup(x_backup_token: str | None = Header(default=None, alias='X-Backup-Token')):
-    # Separate high-entropy secret; never put it in the URL where it can enter logs.
-    if not BACKUP_TOKEN or not x_backup_token or not hmac.compare_digest(x_backup_token, BACKUP_TOKEN):
-        return err('Không được phép truy cập.', 404)
-    if not DB.is_file():
-        return err('Không tìm thấy database trên máy chủ.', 404)
-
-    fd, backup_path = tempfile.mkstemp(prefix='quaza-getkeys-', suffix='.sqlite3')
-    os.close(fd)
-    try:
-        # SQLite's backup API includes committed data from the WAL safely.
-        source = sqlite3.connect(str(DB), timeout=25)
-        target = sqlite3.connect(backup_path)
-        try:
-            source.backup(target)
-        finally:
-            target.close()
-            source.close()
-        return FileResponse(
-            backup_path,
-            media_type='application/vnd.sqlite3',
-            filename='getkeys-backup.sqlite3',
-            headers={'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff'},
-            background=BackgroundTask(lambda: os.path.exists(backup_path) and os.remove(backup_path)),
-        )
-    except Exception:
-        try:
-            os.remove(backup_path)
-        except OSError:
-            pass
-        return err('Không thể tạo bản sao lưu database.', 500)
 
 @app.get('/health')
 async def health():
